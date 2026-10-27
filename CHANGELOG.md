@@ -13,6 +13,14 @@ All notable changes to this project will be documented in this file.
 - LLDB Thread Context blocks include vector and x87 registers at full width
   (spec Table 19b widths 16/32/64) instead of skipping registers wider than
   8 bytes.
+- `memslicer-emu` (optional `emu` extra: Unicorn + Capstone) emulates a slice
+  from a captured thread's registers: forward stepping (`--steps`,
+  `--until`), reverse execution (`--back`, `step_back()`), thread listing and
+  selection (`--list-threads`, `--thread`), vector/FP and `fs_base`/`gs_base`
+  seeding (synthetic GDT on x86) with Windows TEB/PEB resolution,
+  self-modifying-code detection with `--dump-written`, and
+  `--resume-from-syscall` to unwind out of a call the slice was parked in.
+  Usable as a library through `memslicer.emu.open_slice`.
 
 ### Changes
 

@@ -21,6 +21,7 @@ A memory acquisition tool that captures process memory snapshots into the MSL (M
 - Progress reporting with per-region and per-page statistics
 - Companion log file captures all debug output regardless of verbosity flag
 - Cross-platform OS information collection for forensic context
+- **Slice emulation** (`memslicer-emu`, Unicorn + Capstone): step forward and back from a thread's captured registers, self-modifying-code detection, TEB/PEB resolution
 
 ---
 
@@ -733,11 +734,148 @@ resolve it.
 
 ---
 
+## Emulating slices
+
+When a slice captures thread registers (the default; disable with
+`--no-registers`), its execution can be *advanced by emulation* — a slice is a
+static snapshot, so there is no live process to step.
+
+### Built-in emulator (`memslicer-emu`)
+
+A first-party emulator built on [Unicorn](https://www.unicorn-engine.org/) +
+[Capstone](https://www.capstone-engine.org/). Install the `emu` extra and step:
+
+```bash
+pip install memslicer[emu]
+
+memslicer-emu dump.msl --steps 5 -r
+#   arch    : x86_64
+#   entry   : 0x401000
+#   0x00401000  mov rax, 1    [rax=0x1 rip=0x401007]
+#   0x00401007  mov rbx, 2    [rbx=0x2 rip=0x40100e]
+#   ...
+```
+
+It is also usable as a library for programmatic / differential analysis:
+
+```python
+from memslicer.emu import open_slice
+emu = open_slice("dump.msl")        # registers seeded from the Thread Context
+emu.step()
+print(hex(emu.read_reg("rax")))
+print(hex(emu.read_reg("xmm0")))    # vector/FP registers (XMM/YMM) too
+emu.step_back()                     # reverse execution (undo the last step)
+```
+
+Captured **vector/FP registers** (XMM/YMM/...) are seeded at full width when the
+slice carries them, so SIMD/crypto code emulates from the real CPU state.
+
+**Reverse execution** (`emu.step_back()`, or `--back N` on the CLI): a
+CPU-context snapshot plus a memory-write journal per step lets the emulator undo
+instructions, reverting both registers and memory.
+
+**Self-modifying code / unpacking.** The emulator tracks every byte the code
+writes and flags when execution enters previously-written memory — the moment a
+packer jumps into its decoded payload. Recover that payload to disk:
+
+```bash
+memslicer-emu packed.msl -u 0x401000 --dump-written ./unpacked
+#   [self-modifying code: 1 write-then-execute site(s)]
+#     W->X @ 0x000000401020
+#   [wrote 1 dirtied range(s) to ./unpacked]
+#     0x000000401020-0x000000402000  0xfe0 bytes (executed)  -> ./unpacked/written_0x401020_0x402000.bin
+```
+
+```python
+emu.step_until(0x401000)
+emu.self_modified_exec()    # [0x401020] — addresses run from written memory
+emu.written_ranges()        # coalesced dirtied byte ranges
+emu.dump_written("out/")    # write each range out (executed ones = the payload)
+```
+
+**Parked in a syscall.** A process is often captured blocked in a library/kernel
+call (a `Sleep`, a wait, a `recv`), so the captured PC sits in `ntdll`/`kernel`
+and stepping forward would hit a syscall the emulator can't service. Unwind back
+to your own code with `--resume-from-syscall` (`-R`): it scans the stack for the
+caller's return address into the program image and continues there as if the
+call had returned.
+
+```bash
+memslicer-emu parked.msl -R --until 0xb1070 -r
+#   [resume-from-syscall] pc = 0x7c90e514  (ntdll.dll+0x...)
+#     caller return @ 0xb3275  (sample.exe)  [stack 0x..., depth 3]
+#     resumed: pc -> 0xb3275, esp -> 0x...
+```
+
+For a stdcall API that cleans up its own arguments (e.g. `Sleep`'s `ret 4`), add
+`--pop-bytes N` so the caller's stack is left balanced. Override the auto-detected
+image with `--image-range LO:HI`. As a library:
+
+```python
+emu.in_system_call()        # True — PC is outside the program image
+frame = emu.resume_from_syscall(pop_bytes=4)   # find caller, reposition pc/sp
+emu.pc == frame.return_addr  # now back in the image; keep stepping
+```
+
+A slice can capture **more than one thread** (one Thread Context block each).
+By default the emulator seeds from the Current thread, but any captured thread
+can be selected:
+
+```bash
+memslicer-emu dump.msl --list-threads   # list captured threads (Current = '*')
+memslicer-emu dump.msl --thread 200 -s 5 -r   # emulate thread tid=200 instead
+```
+
+```python
+emu = open_slice("dump.msl", thread=200)   # seed from tid 200
+emu.switch_thread(100)                      # re-seed from another thread later
+```
+
+**Segment bases & Windows TEB/PEB.** Captured `fs_base` / `gs_base` are seeded,
+so TEB/PEB- and TLS-relative accesses (`gs:[...]` on x64, `fs:[...]` on x86)
+resolve during emulation:
+
+```python
+emu.segment_base("gs")      # captured GS base (TEB on Windows x64)
+emu.peb_address()           # follow gs:[0x60] / fs:[0x30] to the Windows PEB
+```
+
+On Windows the Frida backend records each thread's TEB as `gs_base` (x64) /
+`fs_base` (x86) (see [Thread registers](#thread-registers)). On x86 the emulator
+installs a synthetic GDT for the captured base (32-bit `FS`/`GS` can't be set as
+a register), so SEH prologues that read `fs:[0]` emulate correctly.
+
+`memslicer-emu` reads zstd, lz4 and uncompressed slices; encrypted slices are not
+supported.
+
+### radare2 plugins
+
+A slice can also be opened in [radare2](https://github.com/radareorg/radare2)
+via the `io.msl` / `bin.msl` / `debug.msl` / `core.msl` plugins:
+
+```bash
+r2 dump.msl                          # static analysis: maps, arch, entrypoint
+r2 -qc 'il; is' dump.msl             # modules (libraries) and symbols / PE exports
+r2 -D msl -d msl://dump.msl          # emulated debugging: ds / dr step via ESIL
+#   > dpt        list captured threads     > dpt=<tid>   switch the seeded thread
+```
+
+The plugins live in [radareorg/radare2-extras](https://github.com/radareorg/radare2-extras)
+under `msl/` (see its `README.md`). `bin.msl` exposes captured modules as
+libraries and symbols, including PE export tables so call targets are named;
+`debug.msl` lists/selects threads (`dpt`). The `msl://` io plugin decodes lz4
+slices; zstd slices are not decodable by radare2 (no zstd) — use `-c lz4`/
+`-c none` or `memslicer-emu`. Encrypted slices are not supported by the
+plugins.
+
+---
+
 ## Architecture
 
 ```
 src/memslicer/
   cli.py                         CLI entry point (click)
+  cli_emu.py                     memslicer-emu CLI (slice emulator)
   acquirer/
     engine.py                    Backend-agnostic acquisition engine
     bridge.py                    DebuggerBridge protocol definition
@@ -766,6 +904,9 @@ src/memslicer/
     constants.py                 Format constants and enumerations
     integrity.py                 BLAKE3 integrity chain
     types.py                     MSL data types
+  emu/
+    loader.py                    Slice -> in-memory image (regions, threads, modules)
+    engine.py                    Unicorn/Capstone emulator (MSLEmulator)
   utils/
     protection.py                Memory protection parsing
     padding.py                   Alignment utilities
@@ -825,6 +966,8 @@ ruff format src/
 | lz4            | >=4.0    | LZ4 compression                |
 | cryptography   | >=42.0   | AES-256-GCM encryption         |
 | argon2-cffi    | >=23.1   | Argon2id key derivation         |
+
+Optional extras: `emu` (`unicorn>=2.0`, `capstone>=5.0`) for `memslicer-emu`.
 
 ---
 
