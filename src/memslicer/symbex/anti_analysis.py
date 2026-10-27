@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import angr
-import claripy
+
+try:
+    import claripy
+except ImportError:  # angr >= 10 vendors claripy as angr.claripy
+    from angr import claripy
 
 
 # ----------------------------------------------------------------------

@@ -4,7 +4,8 @@ import sys
 import pytest
 
 angr = pytest.importorskip("angr")
-claripy = pytest.importorskip("claripy")
+# angr >= 10 vendors claripy as angr.claripy; older releases ship it apart.
+claripy = getattr(angr, "claripy", None) or pytest.importorskip("claripy")
 
 from memslicer.symbex.anti_analysis import (
     SimIsDebuggerPresent,
