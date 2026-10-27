@@ -22,6 +22,8 @@ A memory acquisition tool that captures process memory snapshots into the MSL (M
 - Companion log file captures all debug output regardless of verbosity flag
 - Cross-platform OS information collection for forensic context
 - **Slice emulation** (`memslicer-emu`, Unicorn + Capstone): step forward and back from a thread's captured registers, self-modifying-code detection, TEB/PEB resolution
+- **Behavior graphs** (`memslicer-behavior`): control flow, call graph, syscalls/API calls with decoded arguments and data-flow edges, exported to JSON/DOT/GraphML/GEXF
+- **Symbolic execution** (`memslicer-symbex`, angr) from the captured CPU state, with veritesting and anti-debugging bypasses
 
 ---
 
@@ -848,6 +850,136 @@ a register), so SEH prologues that read `fs:[0]` emulate correctly.
 `memslicer-emu` reads zstd, lz4 and uncompressed slices; encrypted slices are not
 supported.
 
+### Symbolic execution (angr)
+
+Load a slice into [angr](https://angr.io) for symbolic execution from the exact
+captured point — the memory and a thread's registers become an angr `SimState`
+(the Current thread by default; `load_angr(..., thread=tid)` selects another):
+
+```bash
+pip install memslicer[symbex]
+memslicer-symbex dump.msl --find 0x401050 --avoid 0x401080
+```
+
+```python
+from memslicer.symbex import load_angr
+project, state = load_angr("dump.msl")     # state at the captured PC
+simgr = project.factory.simgr(state)
+simgr.explore(find=0x401050)
+```
+
+### Behavior graph (`memslicer-behavior`)
+
+Emulate a slice and extract a **behavior graph** — control flow (basic blocks
+or instructions) plus the system interactions (syscalls / APIs) the code
+performs — for graph-based dynamic analysis:
+
+```bash
+pip install memslicer[emu]
+
+# 1. discover which system calls the code makes
+memslicer-behavior dump.msl --emit-stubs stubs.py -o graph.dot
+
+# 2. edit stubs.py so each call returns what your investigation needs,
+#    then re-run with the edited stubs
+memslicer-behavior dump.msl --stubs stubs.py -o graph.json
+```
+
+A static snapshot has no OS, so system calls cannot be truly executed. Each one
+is modelled by an analyst-editable **stub** (the Speakeasy/Qiling approach): the
+first run auto-generates a skeleton (one function per observed call, pre-filled
+with the observed arguments); you fill in the bodies to return handles, buffers
+or errors and `--stubs` reloads them so emulation advances down the path of
+interest. Output is JSON (node-link) or Graphviz DOT; granularity switches
+between basic blocks and instructions with `--granularity`.
+
+**API calls** are handled the same way: when a call lands on a module's export
+it is resolved to `module!Export`, intercepted, routed to the same stub registry
+(Win64/SysV calling conventions), recorded as a behavior node and returned to
+the caller — so the API body is never emulated. Both **PE exports** (Windows)
+and **ELF `.dynsym` / PLT-GOT imports** (Linux) are resolved; the latter uses
+the captured process's already-bound GOT, so `call func@plt` resolves to the
+owning library's `lib!symbol`. Other addresses are labelled `module+offset`, and
+syscalls are named from per-architecture Linux tables.
+
+**Bundled stub library.** Instead of writing stubs by hand you can start from a
+curated, categorized library covering the APIs malware most often touches
+(file / network / registry / process / memory / library / crypto / system).
+Each stub decodes its interesting arguments, logs them readably, and returns a
+plausible value (a fresh handle, an allocation address, success) so emulation
+keeps advancing. `--stublib` enables it; `--stubs` merges your edits on top:
+
+```bash
+memslicer-behavior dump.msl --stublib -o graph.json              # bundled stubs
+memslicer-behavior dump.msl --stublib --stubs mine.py -o g.json  # + overrides
+```
+
+Every syscall / API node carries a **behavior category**, so the graph groups
+by what the code *does*, not just which symbol it called.
+
+**Data-flow edges.** A lightweight value-equality taint links calls causally:
+a `dataflow` edge when one call's return value is later passed as an argument
+(the handle `CreateFile` returns, consumed by `WriteFile`; the address
+`VirtualAlloc` returns, written by `WriteProcessMemory`), and a `buffer` edge
+when two calls share the same pointer/handle argument (`ReadFile` fills a
+buffer, `send` ships it). Both run automatically for either backend.
+
+**Memory annotations** (`--memory`, on by default). Writes into executable
+memory — unpacking, self-modifying code, code injection — are flagged (the
+writing block is highlighted), every write is bucketed by its target region
+type (heap / stack / image / …), and statically-RWX regions are listed under
+`meta.memory`.
+
+**Dynamic call graph** (`--call-graph`). Overlays function nodes and
+`call`/`ret` edges (a shadow call stack tracks the current function) on top of
+the basic-block CFG.
+
+**High-fidelity Windows emulation (Speakeasy).** For Windows, `--backend
+speakeasy` drives [Speakeasy](https://github.com/mandiant/speakeasy) — built on
+the same Unicorn engine but shipping hundreds of real API handlers plus
+PEB/TEB, the object manager and a fake filesystem/registry/network — and
+projects its emulation onto the same behavior graph. Your `--stublib`/`--stubs`
+stubs still override individual handlers when you want to steer a path:
+
+Speakeasy is not a packaged extra: its PyPI release pins unicorn 1.x
+(incompatible with the `emu` extra and Python 3.12), and PyPI does not accept
+packages that depend on a git URL. Install its git head (unicorn >= 2.1,
+Python >= 3.10) by hand into the same environment:
+
+```bash
+pip install 'memslicer[emu]'
+pip install 'speakeasy-emulator @ git+https://github.com/mandiant/speakeasy.git'
+memslicer-behavior dump.msl --backend speakeasy -o graph.json
+```
+
+**Export & features.** The graph serializes to JSON, Graphviz DOT, **GraphML**
+and **GEXF** (`-f`, or inferred from the `.json`/`.dot`/`.graphml`/`.gexf`
+extension; the XML formats need no extra dependency). `--features` writes a
+fixed-key numeric **feature vector** (node/edge counts by kind/type, calls per
+category, memory and data-flow tallies) ready to stack into an ML matrix.
+`BehaviorGraph.to_networkx()` returns a live `MultiDiGraph` with the optional
+`graph` extra.
+
+For deeper analysis you can also hand a *live* emulator off to angr
+(concrete → symbolic) and let angr's SimOS model the OS from that point on:
+
+```python
+from memslicer.emu import open_slice
+from memslicer.symbex import handoff_to_angr
+emu = open_slice("dump.msl")
+for _ in range(20):
+    emu.step()                       # run concretely to a point of interest
+project, state = handoff_to_angr(emu)  # continue symbolically from here
+simgr = project.factory.simgr(state)
+```
+
+```python
+from memslicer.behavior import trace_slice
+graph = trace_slice("dump.msl")            # registers seeded, hooks installed
+print(graph.meta, len(graph.nodes), graph.events)
+open("graph.dot", "w").write(graph.to_dot())
+```
+
 ### radare2 plugins
 
 A slice can also be opened in [radare2](https://github.com/radareorg/radare2)
@@ -965,6 +1097,8 @@ simgr.explore(find=0x14000175e, avoid=0x140001765)
 src/memslicer/
   cli.py                         CLI entry point (click)
   cli_emu.py                     memslicer-emu CLI (slice emulator)
+  cli_behavior.py                memslicer-behavior CLI (behavior graphs)
+  cli_symbex.py                  memslicer-symbex CLI (angr symbolic execution)
   acquirer/
     engine.py                    Backend-agnostic acquisition engine
     bridge.py                    DebuggerBridge protocol definition
@@ -996,6 +1130,17 @@ src/memslicer/
   emu/
     loader.py                    Slice -> in-memory image (regions, threads, modules)
     engine.py                    Unicorn/Capstone emulator (MSLEmulator)
+  behavior/
+    tracer.py                    Emulation hooks -> BehaviorGraph
+    graph.py                     BehaviorGraph and its JSON/DOT/GraphML/GEXF export
+    stubs.py, stublib.py         Analyst stubs and the bundled categorized stub library
+    resolver.py, pe.py, elf.py   API resolution (PE exports, ELF PLT/GOT)
+    syscalls.py                  Per-architecture syscall tables
+    dataflow.py, probes.py       Data-flow edges and memory-write annotations
+    speakeasy_backend.py         Optional Speakeasy backend
+  symbex/
+    angr_loader.py               Slice / live emulator -> angr project + state
+    anti_analysis.py             Anti-debugging SimProcedures and PEB masking
   utils/
     protection.py                Memory protection parsing
     padding.py                   Alignment utilities
@@ -1056,7 +1201,12 @@ ruff format src/
 | cryptography   | >=42.0   | AES-256-GCM encryption         |
 | argon2-cffi    | >=23.1   | Argon2id key derivation         |
 
-Optional extras: `emu` (`unicorn>=2.0`, `capstone>=5.0`) for `memslicer-emu`.
+Optional extras: `emu` (`unicorn>=2.0`, `capstone>=5.0`) for `memslicer-emu` and
+`memslicer-behavior`; `symbex` (`angr>=9.2`) for `memslicer-symbex`; `graph`
+(`networkx>=3.0`) for `BehaviorGraph.to_networkx()`. `memslicer-behavior
+--backend speakeasy` needs Speakeasy installed by hand from its git head (see
+above). Graph viewer:
+[`tools/graph_viewer.html`](tools/graph_viewer.html).
 
 ---
 

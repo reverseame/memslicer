@@ -21,6 +21,29 @@ All notable changes to this project will be documented in this file.
   self-modifying-code detection with `--dump-written`, and
   `--resume-from-syscall` to unwind out of a call the slice was parked in.
   Usable as a library through `memslicer.emu.open_slice`.
+- `memslicer-symbex` (optional `symbex` extra: angr) loads a slice into angr —
+  captured memory and a thread's registers become a `SimState` at the
+  captured PC — and explores to `--find`/`--avoid` targets, with
+  `--veritesting` state merging, `--bypass-anti-analysis` (debugger-check
+  SimProcedures and PEB masking) and a report of where the solved inputs come
+  from (registers, pointed-to buffers, stdin, files, sockets, argv,
+  environment). `memslicer.symbex.handoff_to_angr(emu)` continues a live
+  emulator symbolically.
+- `memslicer-behavior` (uses the `emu` extra) emulates a slice and extracts a
+  behavior graph: basic blocks, instructions or a function call graph
+  (`-g block|instruction|function`), syscalls named from per-architecture
+  Linux tables, and API calls resolved through PE exports and the captured
+  ELF PLT/GOT and routed to analyst-editable stubs (`--emit-stubs`/`--stubs`)
+  or a bundled categorized stub library with argument decoders
+  (`--stublib`). The graph carries data-flow edges (return value reused as an
+  argument, shared buffers), memory-write annotations, an optional dynamic
+  call graph (`--call-graph`), and exports to JSON, Graphviz DOT (IDA-style
+  disassembly nodes clustered by module, `--style`), GraphML, GEXF, a feature
+  vector (`--features`) and networkx (`graph` extra). `--backend speakeasy`
+  gives high-fidelity Windows API emulation projected onto the same graph;
+  Speakeasy is installed by hand from its git head (not a packaged extra, as
+  PyPI rejects git-URL dependencies).
+- `tools/graph_viewer.html`: a browser viewer for behavior-graph JSON.
 
 ### Changes
 
